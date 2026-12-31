@@ -1,0 +1,6 @@
+{
+  "name": "neiro-steady-crypto",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22" }
+}
