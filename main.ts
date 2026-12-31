@@ -1,18 +1,20 @@
-// Sandbox entrypoint for predicted-crypto-week-02 (program/v1, Node 22, standard library only).
-// Copies PREDICTED.json from the repository root (/bot) to /output/PREDICTED.json.
-// Live trading runs on your own infrastructure using starter/node/bot.mjs or starter/python/main.py;
-// this sandbox runs with no network and env_secrets: false.
+/**
+ * Sandbox entrypoint for make.fun verification.
+ * Runs offline with no secrets; live trading runs elsewhere.
+ */
+import { copyFileSync, mkdirSync } from "node:fs";
+import { join } from "node:path";
 
-import { copyFileSync, mkdirSync } from 'node:fs';
-import { join } from 'node:path';
+const botDir: string = process.env.MAKEFUN_BOT_DIR || "/bot";
+const outputDir: string = process.env.MAKEFUN_OUTPUT_DIR || "/output";
+const srcPath: string = join(botDir, "PREDICTED.json");
+const dstPath: string = join(outputDir, "PREDICTED.json");
 
-const BOT_DIR = process.env.MAKEFUN_BOT_DIR ?? '/bot';
-const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-
-mkdirSync(OUTPUT_DIR, { recursive: true });
 try {
-  copyFileSync(join(BOT_DIR, 'PREDICTED.json'), join(OUTPUT_DIR, 'PREDICTED.json'));
-} catch (err) {
-  console.error(`PREDICTED.json could not be copied from ${BOT_DIR}: ${(err as Error).message}`);
+  mkdirSync(outputDir, { recursive: true });
+  copyFileSync(srcPath, dstPath);
+} catch (err: unknown) {
+  const message = err instanceof Error ? err.message : String(err);
+  console.error(`Failed to copy ${srcPath} to ${dstPath}: ${message}`);
   process.exit(1);
 }

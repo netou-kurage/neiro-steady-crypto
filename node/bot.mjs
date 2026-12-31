@@ -17,6 +17,7 @@
 //   POLL_INTERVAL_SEC  default 300
 //   MAX_GROSS_FRAC     default 0.12 (hard-capped at 0.20)
 //   MAX_SYMBOL_FRAC    default 0.06 (hard-capped at 0.10)
+//   MAX_DAILY_LOSS_FRAC default 0.02 (daily-loss guard)
 //   BOT_STATE_FILE     default ../bot-state.json (gitignored; seq + last orders)
 //   ONCE=1             run a single cycle and exit
 //   DRY_RUN=1          print intended orders without sending them
@@ -136,7 +137,7 @@ function floorQty(qty, maxQty = qty) {
 }
 
 function loadState(path) {
-  const defaults = { seq: Math.floor(Date.now() / 1000), lastOrderAt: {}, tpCapQty: {}, orders: 0, fills: 0 };
+  const defaults = { seq: Math.floor(Date.now() / 1000), lastOrderAt: {}, tpCapQty: {}, orders: 0, fills: 0, dayStartUtc: null, dayStartEquity: null };
   try {
     const raw = JSON.parse(readFileSync(path, 'utf8'));
     return {
@@ -145,6 +146,8 @@ function loadState(path) {
       tpCapQty: raw?.tpCapQty && typeof raw.tpCapQty === 'object' ? raw.tpCapQty : {},
       orders: Number.isFinite(raw?.orders) ? raw.orders : 0,
       fills: Number.isFinite(raw?.fills) ? raw.fills : 0,
+      dayStartUtc: typeof raw?.dayStartUtc === 'string' ? raw.dayStartUtc : null,
+      dayStartEquity: Number.isFinite(raw?.dayStartEquity) && raw.dayStartEquity > 0 ? raw.dayStartEquity : null,
     };
   } catch {
     return defaults;
@@ -164,6 +167,16 @@ async function step(state) {
   ]);
   const equity = Number(account.equity ?? 0);
   if (!Number.isFinite(equity) || equity <= 0) throw new Error('Account equity unavailable');
+  let stateDirty = false;
+  const todayUtc = new Date().toISOString().slice(0, 10);
+  if (state.persist.dayStartUtc !== todayUtc || !(state.persist.dayStartEquity > 0)) {
+    state.persist.dayStartUtc = todayUtc;
+    state.persist.dayStartEquity = equity;
+    stateDirty = true;
+  }
+  const dayStartEquity = state.persist.dayStartEquity;
+  const dailyPnlFrac = (equity - dayStartEquity) / dayStartEquity;
+  const dailyLossTriggered = dailyPnlFrac <= -state.maxDailyLossFrac;
   const positions = new Map(
     (posList.items ?? []).map((p) => [
       String(p.symbol),
@@ -206,7 +219,11 @@ async function step(state) {
       : equity * sig.frac;
     let reason = sig.reason;
     let tpCap = null;
-    if (pos.qty > 0 && pos.avgCost > 0) {
+    if (dailyLossTriggered) {
+      target = 0;
+      reason = 'daily-loss guard';
+      tpCap = null;
+    } else if (pos.qty > 0 && pos.avgCost > 0) {
       if (price < pos.avgCost * 0.97) {
         target = 0;
         reason = 'stop-loss -3%';
@@ -234,7 +251,7 @@ async function step(state) {
 
   let liveGross = unpricedGross + plans.reduce((a, p) => a + p.pos.qty * p.price, 0);
   console.log(
-    `[${ts()}] equity=${equity.toFixed(2)} gross=${liveGross.toFixed(2)} ` +
+    `[${ts()}] equity=${equity.toFixed(2)} dayStart=${dayStartEquity.toFixed(2)} dailyPnl=${(dailyPnlFrac * 100).toFixed(2)}% gross=${liveGross.toFixed(2)} ` +
       plans.map((p) => `${p.symbol} px=${p.price.toFixed(2)} trend=${(p.trend * 100).toFixed(2)}% vol=${(p.volDaily * 100).toFixed(1)}% target=${p.target.toFixed(0)} (${p.reason})`).join(' | '),
   );
 
@@ -244,7 +261,6 @@ async function step(state) {
   );
   const minTrade = Math.max(400, equity * 0.004);
   let drySeq = state.persist.seq;
-  let stateDirty = false;
   if (!state.dryRun && clearedTp.length > 0) {
     for (const sym of clearedTp) delete state.persist.tpCapQty[sym];
     stateDirty = true;
@@ -316,6 +332,7 @@ async function main() {
   const statePath = process.env.BOT_STATE_FILE?.trim() ? resolve(process.env.BOT_STATE_FILE.trim()) : defaultStatePath;
   const maxGrossFrac = clamp(Number(process.env.MAX_GROSS_FRAC ?? '0.12') || 0.12, 0.01, 0.20);
   const maxSymbolFrac = Math.min(maxGrossFrac, clamp(Number(process.env.MAX_SYMBOL_FRAC ?? '0.06') || 0.06, 0.01, 0.10));
+  const maxDailyLossFrac = clamp(Number(process.env.MAX_DAILY_LOSS_FRAC ?? '0.02') || 0.02, 0.001, 0.50);
   const state = {
     baseUrl: process.env.PREDICTED_API_URL?.trim() || process.env.CT_API_URL?.trim() || 'https://api.predicted.gg',
     apiKey: requiredEnv('CT_API_KEY'),
@@ -324,6 +341,7 @@ async function main() {
     pollSec: Math.max(60, Number(process.env.POLL_INTERVAL_SEC) || 300),
     maxGrossFrac,
     maxSymbolFrac,
+    maxDailyLossFrac,
     dryRun: process.env.DRY_RUN === '1',
     history: new Map(),
     historyAt: new Map(),
