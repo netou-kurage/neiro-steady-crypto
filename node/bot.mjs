@@ -21,9 +21,9 @@
 //   ONCE=1             run a single cycle and exit
 //   DRY_RUN=1          print intended orders without sending them
 
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const COMMIT8_RE = /^[0-9a-f]{8}$/i;
 const KRAKEN_PAIR = { 'BTC-USD': 'XBTUSD', 'ETH-USD': 'ETHUSD', 'SOL-USD': 'SOLUSD' };
@@ -61,15 +61,18 @@ async function fetchJson(url) {
 
 /** Mid prices for all symbols in one Kraken ticker call. */
 async function fetchPrices(symbols) {
+  if (symbols.length === 0) return new Map();
   const query = symbols.map((s) => s.replace('-', '/')).join(',');
   const doc = await fetchJson(`https://api.kraken.com/0/public/Ticker?assetVersion=1&pair=${query}`);
-  if (!doc.result) throw new Error(`Kraken ticker: ${(doc.error ?? []).join(', ') || 'no result'}`);
+  if (doc.error?.length || !doc.result) {
+    throw new Error(`Kraken ticker: ${(doc.error ?? []).join(', ') || 'no result'}`);
+  }
   const out = new Map();
   for (const symbol of symbols) {
-    const t = doc.result[symbol.replace('-', '/')];
+    const t = doc.result[symbol.replace('-', '/')] ?? doc.result[KRAKEN_PAIR[symbol]];
     const ask = Number(t?.a?.[0]);
     const bid = Number(t?.b?.[0]);
-    if (ask > 0 && bid > 0) out.set(symbol, (ask + bid) / 2);
+    if (Number.isFinite(ask) && Number.isFinite(bid) && ask > 0 && bid > 0) out.set(symbol, (ask + bid) / 2);
   }
   return out;
 }
@@ -79,9 +82,15 @@ async function fetchCloses(symbol) {
   const pair = KRAKEN_PAIR[symbol];
   if (!pair) return [];
   const doc = await fetchJson(`https://api.kraken.com/0/public/OHLC?pair=${pair}&interval=15`);
-  if (!doc.result) throw new Error(`Kraken OHLC ${symbol}: ${(doc.error ?? []).join(', ') || 'no result'}`);
+  if (doc.error?.length || !doc.result) {
+    throw new Error(`Kraken OHLC ${symbol}: ${(doc.error ?? []).join(', ') || 'no result'}`);
+  }
   const rows = Object.values(doc.result).find((v) => Array.isArray(v)) ?? [];
-  return rows.map((r) => Number(r[4])).filter((x) => x > 0);
+  const lastCommitted = Number(doc.result.last);
+  const closedRows = Number.isFinite(lastCommitted)
+    ? rows.filter((r) => Number(r[0]) <= lastCommitted)
+    : rows.slice(0, -1);
+  return closedRows.map((r) => Number(r[4])).filter((x) => Number.isFinite(x) && x > 0);
 }
 
 function ema(values, period) {
@@ -119,20 +128,32 @@ export function targetFraction(closes, maxSymbolFrac) {
   return { frac: null, trend, volDaily, reason: 'no trend: hold' }; // null = keep current
 }
 
-function floorQty(qty) {
+function floorQty(qty, maxQty = qty) {
   const scale = 10 ** QTY_DECIMALS;
-  return (Math.floor(qty * scale + 1e-9) / scale).toFixed(QTY_DECIMALS);
+  let units = Math.floor(qty * scale);
+  if (units / scale > maxQty) units -= 1;
+  return (Math.max(0, units) / scale).toFixed(QTY_DECIMALS);
 }
 
 function loadState(path) {
+  const defaults = { seq: Math.floor(Date.now() / 1000), lastOrderAt: {}, tpCapQty: {}, orders: 0, fills: 0 };
   try {
-    return JSON.parse(readFileSync(path, 'utf8'));
+    const raw = JSON.parse(readFileSync(path, 'utf8'));
+    return {
+      seq: Number.isInteger(raw?.seq) && raw.seq >= 0 ? raw.seq : defaults.seq,
+      lastOrderAt: raw?.lastOrderAt && typeof raw.lastOrderAt === 'object' ? raw.lastOrderAt : {},
+      tpCapQty: raw?.tpCapQty && typeof raw.tpCapQty === 'object' ? raw.tpCapQty : {},
+      orders: Number.isFinite(raw?.orders) ? raw.orders : 0,
+      fills: Number.isFinite(raw?.fills) ? raw.fills : 0,
+    };
   } catch {
-    return { seq: Math.floor(Date.now() / 1000), lastOrderAt: {}, orders: 0, fills: 0 };
+    return defaults;
   }
 }
 function saveState(path, state) {
-  writeFileSync(path, `${JSON.stringify(state, null, 2)}\n`, 'utf8');
+  const tmpPath = `${path}.tmp`;
+  writeFileSync(tmpPath, `${JSON.stringify(state, null, 2)}\n`, 'utf8');
+  renameSync(tmpPath, path);
 }
 
 async function step(state) {
@@ -148,73 +169,128 @@ async function step(state) {
       String(p.symbol),
       {
         qty: Number(p.qty ?? 0),
-        qtyText: String(p.qty ?? '0'),
+        qtyText: String(p.qty ?? '0').trim(),
         avgCost: Number(p.avg_cost ?? p.average_cost ?? p.cost_basis_per_unit ?? 0),
+        marketValue: Number(p.market_value ?? 0),
       },
     ]),
   );
 
-  // Refresh OHLC history at most every 10 minutes.
-  if (Date.now() - state.historyAt > 10 * 60 * 1000) {
-    for (const symbol of state.symbols) {
-      try {
-        state.history.set(symbol, await fetchCloses(symbol));
-      } catch (err) {
-        console.error(`[${ts()}] ${symbol} history failed: ${err.message}`);
+  // Refresh OHLC history at most every 10 minutes per symbol; retry failed symbols on the next tick.
+  for (const symbol of state.symbols) {
+    if (Date.now() - (state.historyAt.get(symbol) ?? 0) <= 10 * 60 * 1000) continue;
+    try {
+      const closes = await fetchCloses(symbol);
+      if (closes.length > 0) {
+        state.history.set(symbol, closes);
+        state.historyAt.set(symbol, Date.now());
       }
+    } catch (err) {
+      console.error(`[${ts()}] ${symbol} history failed: ${err.message}`);
     }
-    state.historyAt = Date.now();
   }
 
   // First pass: desired targets, then scale to the gross cap.
   const plans = [];
+  const clearedTp = [];
   for (const symbol of state.symbols) {
     const price = prices.get(symbol);
-    const pos = positions.get(symbol) ?? { qty: 0, qtyText: '0', avgCost: 0 };
+    const pos = positions.get(symbol) ?? { qty: 0, qtyText: '0', avgCost: 0, marketValue: 0 };
+    if (pos.qty <= 0 && state.persist.tpCapQty[symbol] !== undefined) clearedTp.push(symbol);
     if (!price) continue;
-    const sig = targetFraction(state.history.get(symbol) ?? [], state.maxSymbolFrac);
-    let target = sig.frac === null ? pos.qty * price : equity * sig.frac;
+    const sig = state.history.has(symbol)
+      ? targetFraction(state.history.get(symbol), state.maxSymbolFrac)
+      : { frac: null, trend: 0, volDaily: 0, reason: 'history unavailable: hold' };
+    let target = sig.frac === null
+      ? Math.min(pos.qty * price, equity * state.maxSymbolFrac)
+      : equity * sig.frac;
     let reason = sig.reason;
+    let tpCap = null;
     if (pos.qty > 0 && pos.avgCost > 0) {
-      if (price < pos.avgCost * 0.97) { target = 0; reason = 'stop-loss -3%'; }
-      else if (price > pos.avgCost * 1.06) { target = Math.min(target, pos.qty * price * 0.5); reason = 'take-profit +6%: half'; }
+      if (price < pos.avgCost * 0.97) {
+        target = 0;
+        reason = 'stop-loss -3%';
+      } else if (state.persist.tpCapQty[symbol] > 0 || price > pos.avgCost * 1.06) {
+        const tpQty = state.persist.tpCapQty[symbol] > 0 ? state.persist.tpCapQty[symbol] : pos.qty * 0.5;
+        const tpTarget = tpQty * price;
+        if (tpTarget < target) {
+          target = tpTarget;
+          reason = 'take-profit +6%: half';
+          tpCap = tpQty;
+        }
+      }
     }
-    plans.push({ symbol, price, pos, target, reason, trend: sig.trend, volDaily: sig.volDaily });
+    plans.push({ symbol, price, pos, target, reason, tpCap, trend: sig.trend, volDaily: sig.volDaily });
   }
+  const unpricedGross = [...positions.entries()]
+    .filter(([sym]) => !prices.has(sym))
+    .reduce((a, [, pos]) => a + Math.max(0, Number.isFinite(pos.marketValue) && pos.marketValue > 0 ? pos.marketValue : pos.qty * pos.avgCost), 0);
   const grossTarget = plans.reduce((a, p) => a + p.target, 0);
   const grossCap = equity * state.maxGrossFrac;
-  if (grossTarget > grossCap) for (const p of plans) p.target *= grossCap / grossTarget;
+  const availableGrossCap = Math.max(0, grossCap - unpricedGross);
+  if (grossTarget > availableGrossCap && grossTarget > 0) {
+    for (const p of plans) p.target *= availableGrossCap / grossTarget;
+  }
 
+  let liveGross = unpricedGross + plans.reduce((a, p) => a + p.pos.qty * p.price, 0);
   console.log(
-    `[${ts()}] equity=${equity.toFixed(2)} gross=${plans.reduce((a, p) => a + p.pos.qty * p.price, 0).toFixed(2)} ` +
+    `[${ts()}] equity=${equity.toFixed(2)} gross=${liveGross.toFixed(2)} ` +
       plans.map((p) => `${p.symbol} px=${p.price.toFixed(2)} trend=${(p.trend * 100).toFixed(2)}% vol=${(p.volDaily * 100).toFixed(1)}% target=${p.target.toFixed(0)} (${p.reason})`).join(' | '),
   );
 
-  for (const p of plans) {
-    const current = p.pos.qty * p.price;
-    let delta = p.target - current;
-    // Tranche entries/exits: at most 45% of the gap (min $600) per tick,
-    // so exposure builds gradually and fills are spread over time.
-    const maxStep = Math.max(600, Math.abs(delta) * 0.45);
-    delta = clamp(delta, -maxStep, maxStep);
-    if (Math.abs(delta) < Math.max(400, equity * 0.004)) continue;
-    const lastAt = state.persist.lastOrderAt[p.symbol] ?? 0;
-    if (Date.now() - lastAt < 15 * 60 * 1000 && !p.reason.startsWith('stop')) continue;
+  // Execute sells before buys so freed gross exposure is available within the cap.
+  const orderedPlans = [...plans].sort(
+    (a, b) => (a.target - a.pos.qty * a.price) - (b.target - b.pos.qty * b.price),
+  );
+  const minTrade = Math.max(400, equity * 0.004);
+  let drySeq = state.persist.seq;
+  let stateDirty = false;
+  if (!state.dryRun && clearedTp.length > 0) {
+    for (const sym of clearedTp) delete state.persist.tpCapQty[sym];
+    stateDirty = true;
+  }
 
-    state.persist.seq += 1;
-    const clientOrderId = `mf1.${state.commit8}.${state.persist.seq}`;
-    const orderRequest = delta > 0
+  for (const p of orderedPlans) {
+    const current = p.pos.qty * p.price;
+    const isStop = p.reason.startsWith('stop');
+    const isExit = p.target === 0 && p.pos.qty > 0;
+    let delta = p.target - current;
+    if (isStop) {
+      delta = -current;
+    } else {
+      // Tranche entries/exits: at most 45% of the gap (min $600) per tick,
+      // so exposure builds gradually and fills are spread over time.
+      const maxStep = Math.max(600, Math.abs(delta) * 0.45);
+      delta = clamp(delta, -maxStep, maxStep);
+      // Avoid leaving an uncloseable stub below minTrade on a full exit.
+      if (isExit && current + delta < minTrade) delta = -current;
+    }
+    if (delta > 0) delta = Math.min(delta, Math.max(0, grossCap - liveGross));
+    if (delta === 0 || (!isExit && Math.abs(delta) < minTrade)) continue;
+    const lastAt = state.persist.lastOrderAt[p.symbol] ?? 0;
+    if (Date.now() - lastAt < 15 * 60 * 1000 && !isStop) continue;
+
+    const side = delta > 0 ? 'buy' : 'sell';
+    const sellQty = side === 'sell'
+      ? (isExit && Math.abs(delta) >= current * 0.99
+          ? p.pos.qtyText
+          : floorQty(Math.min(p.pos.qty, Math.abs(delta) / p.price), p.pos.qty))
+      : null;
+    if (side === 'sell' && !(Number(sellQty) > 0)) continue;
+
+    const nextSeq = state.dryRun ? (drySeq += 1) : (state.persist.seq += 1);
+    const clientOrderId = `mf1.${state.commit8}.${nextSeq}`;
+    const orderRequest = side === 'buy'
       ? { client_order_id: clientOrderId, symbol: p.symbol, asset_class: 'crypto', side: 'buy', type: 'market', notional: delta.toFixed(2), time_in_force: 'gtc' }
-      : {
-          client_order_id: clientOrderId, symbol: p.symbol, asset_class: 'crypto', side: 'sell', type: 'market',
-          qty: p.target === 0 && Math.abs(delta) >= current * 0.99 ? p.pos.qtyText : floorQty(Math.min(p.pos.qty, Math.abs(delta) / p.price)),
-          time_in_force: 'gtc',
-        };
-    if (orderRequest.side === 'sell' && !(Number(orderRequest.qty) > 0)) continue;
+      : { client_order_id: clientOrderId, symbol: p.symbol, asset_class: 'crypto', side: 'sell', type: 'market', qty: sellQty, time_in_force: 'gtc' };
     if (state.dryRun) {
       console.log(`[${ts()}] DRY_RUN ${JSON.stringify(orderRequest)} (${p.reason})`);
+      liveGross += side === 'buy' ? delta : -Number(sellQty) * p.price;
       continue;
     }
+    // Persist incremented seq before POST so a crash mid-request never reuses a client_order_id.
+    saveState(state.statePath, state.persist);
+    stateDirty = false;
     try {
       const accepted = await apiJson(state.baseUrl, state.apiKey, '/v1/orders', {
         method: 'POST',
@@ -222,30 +298,35 @@ async function step(state) {
       });
       state.persist.orders += 1;
       state.persist.lastOrderAt[p.symbol] = Date.now();
+      if (p.tpCap > 0 && side === 'sell') state.persist.tpCapQty[p.symbol] = p.tpCap;
       const status = accepted.order?.status ?? 'accepted';
       if (status === 'filled' || Number(accepted.order?.filled_qty ?? 0) > 0) state.persist.fills += 1;
+      liveGross += side === 'buy' ? delta : -Number(sellQty) * p.price;
       console.log(`[${ts()}] ${orderRequest.side} ${p.symbol} ${orderRequest.notional ? '$' + orderRequest.notional : orderRequest.qty} id=${clientOrderId} status=${status} filled_qty=${accepted.order?.filled_qty ?? '?'} (${p.reason})`);
       saveState(state.statePath, state.persist);
     } catch (err) {
       console.error(`[${ts()}] ${p.symbol} order refused: ${err.message}`);
     }
   }
-  saveState(state.statePath, state.persist);
+  if (!state.dryRun && stateDirty) saveState(state.statePath, state.persist);
 }
 
 async function main() {
-  const statePath = resolve(process.env.BOT_STATE_FILE?.trim() || '../bot-state.json');
+  const defaultStatePath = fileURLToPath(new URL('../bot-state.json', import.meta.url));
+  const statePath = process.env.BOT_STATE_FILE?.trim() ? resolve(process.env.BOT_STATE_FILE.trim()) : defaultStatePath;
+  const maxGrossFrac = clamp(Number(process.env.MAX_GROSS_FRAC ?? '0.12') || 0.12, 0.01, 0.20);
+  const maxSymbolFrac = Math.min(maxGrossFrac, clamp(Number(process.env.MAX_SYMBOL_FRAC ?? '0.06') || 0.06, 0.01, 0.10));
   const state = {
     baseUrl: process.env.PREDICTED_API_URL?.trim() || process.env.CT_API_URL?.trim() || 'https://api.predicted.gg',
     apiKey: requiredEnv('CT_API_KEY'),
     commit8: requiredEnv('RACE_COMMIT8').toLowerCase(),
     symbols: (process.env.TRADE_SYMBOLS ?? 'BTC-USD,ETH-USD,SOL-USD').split(',').map((s) => s.trim()).filter(Boolean),
     pollSec: Math.max(60, Number(process.env.POLL_INTERVAL_SEC) || 300),
-    maxGrossFrac: clamp(Number(process.env.MAX_GROSS_FRAC ?? '0.12') || 0.12, 0.01, 0.20),
-    maxSymbolFrac: clamp(Number(process.env.MAX_SYMBOL_FRAC ?? '0.06') || 0.06, 0.01, 0.10),
+    maxGrossFrac,
+    maxSymbolFrac,
     dryRun: process.env.DRY_RUN === '1',
     history: new Map(),
-    historyAt: 0,
+    historyAt: new Map(),
     statePath,
     persist: loadState(statePath),
   };
